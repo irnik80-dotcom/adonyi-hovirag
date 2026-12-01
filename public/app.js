@@ -392,9 +392,9 @@ async function viewNew(preselect) {
     if (st.to < st.from) st.to = st.from;
     renderCal(); renderDays();
     const ds = dates(); const n = ds.length;
-    const now = ds.filter((x) => x <= srvToday).length;
+    const now = n;
     const future = st.kind === 'use' && ds.some((x) => x > srvToday);
-    $('dnote').hidden = !future; $('dnote').textContent = 'A jövőbeli napok tervezett szabadidők: az egyenleget csak a kivétel napjától csökkentik.';
+    $('dnote').hidden = !future; $('dnote').textContent = 'A jövőbeli napok tervezett szabadidők: az egyenlegből azonnal levonódnak. Ha mégsem történik meg, a dolgozó lapján lemondhatod (sztornó).';
     const span = st.from === st.to ? dotted(st.from) : `${dotted(st.from)} – ${dotted(st.to)}`;
     $('dsum').innerHTML = st.wait ? `<b>${dotted(st.from)}</b> · koppints a záró napra, vagy maradjon egy nap.` : n ? `<b>${span}</b> · ${n} nap${n > 1 ? ` × ${fmt(minutes())} = ${fmt(n * minutes())}` : ''}` : 'Nincs kijelölt nap.';
     const leave = st.kind === 'leave';
@@ -543,7 +543,7 @@ async function viewWorker(id) {
   $app.innerHTML = '<p class="empty">Betöltés…</p>';
   const { worker, entries, signatures, groups, namedays = [], today: srvToday } = await api(`/workers/${id}/entries`);
   const myGroups = groups.filter((g) => gidsOf(worker).includes(g.id));
-  const f = { type: 'all', range: 'all', year: 'edu' };
+  const f = { type: 'all', range: 'all', year: 'edu', cancel: false };
   const isPlanned = (e) => e.date > srvToday && !e.reversed && e.kind === 'use';
   $app.innerHTML = `
     <div class="topbar withart"><a class="back" href="#/" aria-label="Vissza">${ICONS.back}</a><h2>${esc(worker.name)}</h2></div>${ICONS.flowerArt}
@@ -552,7 +552,7 @@ async function viewWorker(id) {
       <button class="btn small" id="unpark" type="button" style="margin-top:8px">Visszahozás aktívként</button></div>` : ''}
     ${worker.active === 0 ? '<div class="banner park"><b>Kilépett dolgozó</b><br><small>A listákban és kimutatásokban nem szerepel. Törölni a Beállításokban lehet.</small></div>' : ''}
     <div class="hero"><div class="top"><span>Aktuális egyenleg</span><div class="big">${bigTime(worker.balance)}</div></div>
-      ${worker.planned ? `<div class="pills"><span class="pill">Tervezett: ${fmt(worker.planned, true)}</span></div>` : ''}</div>
+      ${worker.planned ? `<div class="pills"><span class="pill">ebből tervezett: ${fmt(worker.planned, true)}</span></div>` : ''}</div>
     ${worker.active === 1 ? `<a class="btn" href="#/uj?w=${worker.id}" style="text-decoration:none">+ Új tétel ennek a dolgozónak</a>` : ''}
     <div class="row" style="margin-top:10px"><a class="btn ghost small" style="flex:1;text-align:center;text-decoration:none" href="#/kimutatas?w=${worker.id}">Kimutatás</a>
       <a class="btn ghost small" style="flex:1;text-align:center;text-decoration:none" href="#/szabadsag/${worker.id}">Szabadság</a>
@@ -569,13 +569,14 @@ async function viewWorker(id) {
     <div class="field"><span class="label">Tételek</span>
       <div class="quick chips" id="ft" style="margin-top:0"><button type="button" data-ft="all" aria-pressed="true">Mind</button><button type="button" data-ft="credit">Túlóra</button><button type="button" data-ft="use">Szabadidő</button><button type="button" data-ft="planned">Tervezett</button></div>
       <div class="quick chips" id="fr"><button type="button" data-fr="all" aria-pressed="true">Mindig</button><button type="button" data-fr="edu">Nevelési év</button><button type="button" data-fr="90">Utolsó 90 nap</button></div></div>
+    ${entries.some((e) => e.kind === 'reversal' || e.reversed) ? '<label class="check"><input type="checkbox" id="showcan"><span>Sztornózott tételek is látszódjanak</span></label>' : ''}
     <div class="entries" id="e"></div>
     <p class="tabs-note">A tételek nem törölhetők, hibát sztornóval lehet javítani.</p>${nav('')}`;
 
   const drawYear = () => {
     const d = new Date();
     const start = f.year === 'edu' ? eduYearStart(d) : `${d.getFullYear()}-01-01`;
-    const live = entries.filter((e) => e.date <= srvToday);
+    const live = entries;
     const before = live.filter((e) => e.date < start || (e.kind === 'opening' && e.date >= start)).reduce((s, e) => s + e.minutes, 0);
     const inRange = live.filter((e) => e.date >= start && e.kind !== 'opening');
     const gained = inRange.reduce((s, e) => s + Math.max(e.minutes, 0), 0);
@@ -589,7 +590,7 @@ async function viewWorker(id) {
   const drawEntries = () => {
     const d = new Date();
     const from = f.range === 'edu' ? eduYearStart(d) : f.range === '90' ? iso(new Date(d.getTime() - 90 * 864e5)) : '0000-00-00';
-    const rows = entries.filter((e) => e.date >= from && (f.type === 'all' || (f.type === 'credit' && e.kind === 'credit') || (f.type === 'use' && e.kind === 'use' && !isPlanned(e)) || (f.type === 'planned' && isPlanned(e))));
+    const rows = entries.filter((e) => e.date >= from && (f.cancel || !(e.kind === 'reversal' || e.reversed)) && (f.type === 'all' || (f.type === 'credit' && e.kind === 'credit') || (f.type === 'use' && e.kind === 'use' && !isPlanned(e)) || (f.type === 'planned' && isPlanned(e))));
     document.getElementById('e').innerHTML = rows.length ? rows.map((e) => {
       const planned = isPlanned(e);
       return `<div class="entry ${e.kind === 'reversal' || e.reversed ? 'dim' : ''} ${planned ? 'planned' : ''}">
@@ -640,6 +641,7 @@ async function viewWorker(id) {
     f[key] = b.dataset[attr]; document.querySelectorAll(sel).forEach((x) => x.setAttribute('aria-pressed', x === b)); drawEntries();
   }));
   chips('[data-ft]', 'ft', 'type'); chips('[data-fr]', 'fr', 'range');
+  document.getElementById('showcan')?.addEventListener('change', (ev) => { f.cancel = ev.target.checked; drawEntries(); });
   drawYear(); drawEntries();
   const up = document.getElementById('unpark');
   if (up) up.onclick = async () => { await api(`/workers/${id}`, { method: 'PATCH', body: { status: 'active' } }); toast('Visszahozva'); viewWorker(id); };

@@ -175,11 +175,11 @@ const shortHu = (iso) => new Intl.DateTimeFormat('hu-HU', { month: 'short', day:
 
 const todayBudapest = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Budapest' }).format(new Date());
 
-// ?1 = a mai nap, ?2 = az előző hónap utolsó napja. Az egyenleg csak a mai napig (és azt is beleértve) rögzített tételeket számolja,
-// a jövőbeli, tervezett szabadidő külön oszlop.
+// ?1 = a mai nap, ?2 = az előző hónap utolsó napja. Az egyenleg minden tételt tartalmaz, a jövőbeli (tervezett) szabadidőt is:
+// az azonnal levonódik. A `planned` oszlop csak tájékoztató: ebből mennyi esik a mai napnál későbbre.
 const BALANCES = `
   SELECT w.id, w.name, w.first_name, w.active,
-    COALESCE((SELECT SUM(minutes) FROM entries e WHERE e.worker_id = w.id AND e.date <= ?1), 0) AS balance,
+    COALESCE((SELECT SUM(minutes) FROM entries e WHERE e.worker_id = w.id), 0) AS balance,
     COALESCE((SELECT SUM(minutes) FROM entries e WHERE e.worker_id = w.id AND e.date > ?1), 0) AS planned,
     (SELECT MAX(date) FROM entries e WHERE e.worker_id = w.id AND e.date <= ?1) AS last_date,
     (SELECT minutes FROM entries x WHERE x.worker_id = w.id AND x.date <= ?1 ORDER BY x.date DESC, x.id DESC LIMIT 1) AS last_minutes,
@@ -248,12 +248,16 @@ async function buildReport(env, url, today) {
       : 'SELECT id, name FROM workers WHERE active = 1 ORDER BY name COLLATE NOCASE')
     .bind(...(one ? [Number(only)] : grp ? [Number(only.slice(1))] : [])).all()).results;
   const rows = (await env.DB.prepare(
-    'SELECT id, worker_id, date, minutes, kind, note FROM entries WHERE date <= ? ORDER BY date, id').bind(to).all()).results;
+    'SELECT id, worker_id, date, minutes, kind, note, reverses_id FROM entries WHERE date <= ? ORDER BY date, id').bind(to).all()).results;
   const sigs = (await env.DB.prepare('SELECT id, worker_id, signed_on FROM signatures WHERE from_date = ? AND to_date = ?').bind(from, to).all()).results;
   const sheets = workers.map((w) => {
     const mine = rows.filter((r) => r.worker_id === w.id);
     const opening = mine.filter((r) => r.date < from).reduce((a, r) => a + r.minutes, 0);
-    const entries = mine.filter((r) => r.date >= from);
+    let entries = mine.filter((r) => r.date >= from);
+    // A kimutatáson ne szerepeljen az az eredeti tétel és a sztornója, ha mindkettő az időszakon belül van (kioltják egymást)
+    const inPeriod = new Set(entries.map((r) => r.id));
+    const cancelled = new Set(entries.filter((r) => r.kind === 'reversal' && inPeriod.has(r.reverses_id)).flatMap((r) => [r.id, r.reverses_id]));
+    entries = entries.filter((r) => !cancelled.has(r.id)).map(({ reverses_id, ...rest }) => rest);
     const sig = sigs.find((x) => x.worker_id === w.id);
     return { worker: w, opening, entries, closing: opening + entries.reduce((a, r) => a + r.minutes, 0), signed: sig ? { id: sig.id, signed_on: sig.signed_on } : null };
   });
