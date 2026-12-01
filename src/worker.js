@@ -2,6 +2,8 @@
 // Titkok (wrangler secret put): ADMIN_PASSWORD, SESSION_SECRET
 
 import { NEVNAPOK } from './nevnapok.js';
+import { handleSummer } from './summer.js';
+import { handleBackup, dailyBackup } from './backup.js';
 import { SCHEMA, TEMPLATES_TABLE, DEFAULT_TEMPLATES, GROUPS_TABLE, DEFAULT_GROUPS } from './schema.js';
 
 const COOKIE = 'hovirag_session';
@@ -205,6 +207,9 @@ async function runSchema(env) {
   // Keresztnév a névnapokhoz (nem jelenik meg a listákban)
   try { await env.DB.prepare('SELECT first_name FROM workers LIMIT 1').first(); }
   catch { await env.DB.prepare("ALTER TABLE workers ADD COLUMN first_name TEXT NOT NULL DEFAULT ''").run(); }
+  // Szabadság kézi „kivett” jelölése (a napja előtt is); a múltbeli nap jelölés nélkül is kivettnek számít
+  try { await env.DB.prepare('SELECT taken FROM leaves LIMIT 1').first(); }
+  catch { await env.DB.prepare('ALTER TABLE leaves ADD COLUMN taken INTEGER NOT NULL DEFAULT 0').run(); }
   const had = await env.DB.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'note_templates'").first();
   await env.DB.prepare(TEMPLATES_TABLE).run();
   if (!had) {
@@ -267,6 +272,8 @@ async function buildReport(env, url, today) {
   return { today, from, to, generated: today, scope, sheets };
 }
 
+const BACKUP_CRON = '15 1 * * *';
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -299,6 +306,11 @@ export default {
     const prevEnd = prevMonthEnd(today);
 
     try {
+      // Nyári beosztás: külön modul (src/summer.js)
+      if (path.startsWith('/api/summer/')) return await handleSummer(request, env, { path, method, json, fail, audit });
+      // Automatikus és kézi biztonsági mentések (src/backup.js)
+      if (path === '/api/backups' || path.startsWith('/api/backups/')) return await handleBackup(request, env, { path, method, json, fail, audit });
+
       if (path === '/api/workers' && method === 'GET') {
         const { results } = await env.DB.prepare(`${BALANCES} ORDER BY w.active DESC, w.name COLLATE NOCASE`).bind(today, prevEnd).all();
         const upcoming = (await env.DB.prepare(
@@ -673,13 +685,13 @@ export default {
         const month = url.searchParams.get('month') || today.slice(0, 7);
         if (!/^\d{4}-\d{2}$/.test(month)) return fail(400, 'Hibás hónap.');
         const entries = (await env.DB.prepare(
-          `SELECT e.id, e.date, e.minutes, e.note, w.id AS worker_id, w.name
+          `SELECT e.id, e.date, e.minutes, e.note, e.kind, w.id AS worker_id, w.name
            FROM entries e JOIN workers w ON w.id = e.worker_id
-           WHERE e.kind = 'use' AND w.active = 1 AND e.date >= ? AND e.date <= ?
+           WHERE e.kind IN ('use', 'credit') AND w.active = 1 AND e.date >= ? AND e.date <= ?
              AND NOT EXISTS (SELECT 1 FROM entries r WHERE r.reverses_id = e.id)
            ORDER BY e.date, w.name COLLATE NOCASE`).bind(`${month}-01`, `${month}-31`).all()).results;
         const leaves = (await env.DB.prepare(
-          `SELECT l.id, l.date, w.id AS worker_id, w.name FROM leaves l JOIN workers w ON w.id = l.worker_id
+          `SELECT l.id, l.date, l.taken, w.id AS worker_id, w.name FROM leaves l JOIN workers w ON w.id = l.worker_id
            WHERE w.active = 1 AND l.date >= ? AND l.date <= ? ORDER BY l.date, w.name COLLATE NOCASE`).bind(`${month}-01`, `${month}-31`).all()).results;
         return json({ today, month, entries, leaves });
       }
@@ -720,7 +732,7 @@ export default {
           `SELECT w.id, w.name, (SELECT group_id FROM staff_group_members g WHERE g.worker_id = w.id) AS group_id FROM workers w WHERE w.active = 1 ORDER BY w.name COLLATE NOCASE`).all()).results;
         const budgets = (await env.DB.prepare('SELECT * FROM leave_budget WHERE year IN (?1, ?2)').bind(year, year - 1).all()).results;
         const used = (await env.DB.prepare(
-          `SELECT worker_id, CAST(substr(date, 1, 4) AS INTEGER) AS y, COUNT(*) AS n, SUM(CASE WHEN date <= ?3 THEN 1 ELSE 0 END) AS past
+          `SELECT worker_id, CAST(substr(date, 1, 4) AS INTEGER) AS y, COUNT(*) AS n, SUM(CASE WHEN date <= ?3 OR taken = 1 THEN 1 ELSE 0 END) AS past
            FROM leaves WHERE substr(date, 1, 4) IN (?1, ?2) GROUP BY worker_id, y`).bind(String(year), String(year - 1), today).all()).results;
         const out = ws.map((x) => {
           const b = budgets.find((r) => r.worker_id === x.id && r.year === year) || { entitlement: 0, carry: 0 };
@@ -740,7 +752,7 @@ export default {
         const b = (await env.DB.prepare('SELECT entitlement, carry FROM leave_budget WHERE worker_id = ? AND year = ?').bind(id, year).first()) || { entitlement: 0, carry: 0 };
         const pb = await env.DB.prepare('SELECT entitlement, carry FROM leave_budget WHERE worker_id = ? AND year = ?').bind(id, year - 1).first();
         const pu = (await env.DB.prepare("SELECT COUNT(*) AS n FROM leaves WHERE worker_id = ? AND substr(date, 1, 4) = ?").bind(id, String(year - 1)).first()).n;
-        const leaves = (await env.DB.prepare('SELECT id, date, note FROM leaves WHERE worker_id = ? AND substr(date, 1, 4) = ? ORDER BY date').bind(id, String(year)).all()).results;
+        const leaves = (await env.DB.prepare('SELECT id, date, note, taken FROM leaves WHERE worker_id = ? AND substr(date, 1, 4) = ? ORDER BY date').bind(id, String(year)).all()).results;
         return json({ year, today, worker: wk, budget: b, prev_remaining: pb ? pb.entitlement + pb.carry - pu : null, leaves });
       }
       if (path === '/api/leave' && method === 'POST') {
@@ -764,6 +776,22 @@ export default {
         await env.DB.prepare(`DELETE FROM leaves WHERE id IN (${ph})`).bind(...ids).run();
         if (rows.length) await audit(env, 'leave.delete', { workerId: rows[0].worker_id, count: rows.length, from: rows[0].date, to: rows[rows.length - 1].date });
         return json({ ok: true, deleted: rows.length });
+      }
+      // Tervezett szabadság kézi „kivett”-re állítása (vagy vissza tervezettre)
+      if (path === '/api/leave/taken' && method === 'POST') {
+        const b = await request.json();
+        const ids = (b.ids || []).map(Number).filter(Number.isInteger).slice(0, 400);
+        if (!ids.length) return fail(400, 'Nincs kijelölt nap.');
+        // A következő évi szabadság csak január 1-től vehető ki (tárgyévre szól)
+        if (b.taken) {
+          const yNow = todayBudapest().slice(0, 4);
+          const ahead = await env.DB.prepare(`SELECT COUNT(*) AS n FROM leaves WHERE id IN (${ids.map(() => '?').join(',')}) AND substr(date, 1, 4) > ?`).bind(...ids, yNow).first();
+          if (ahead.n) return fail(400, `A következő évi szabadság csak január 1-től állítható kivettre (${ahead.n} nap).`);
+        }
+        const ph = ids.map(() => '?').join(',');
+        const rows = (await env.DB.prepare(`UPDATE leaves SET taken = ? WHERE id IN (${ph}) RETURNING worker_id, date`).bind(b.taken ? 1 : 0, ...ids).all()).results.sort((x, y) => (x.date < y.date ? -1 : 1));
+        if (rows.length) await audit(env, 'leave.taken', { workerId: rows[0].worker_id, count: rows.length, taken: Boolean(b.taken), from: rows[0].date, to: rows[rows.length - 1].date });
+        return json({ ok: true, updated: rows.length });
       }
       if (path === '/api/leave/budget' && method === 'PUT') {
         const b = await request.json();
@@ -919,9 +947,12 @@ export default {
   },
 
   // Naponta egyszer (wrangler.toml cron): ha egy hét múlva valakinek névnapja van, értesítést küld a feliratkozott eszközöknek.
+  // Éjjel (UTC 01:15) az automatikus biztonsági mentés fut; a reggeli futás pótolja, ha az éjjeli elmaradt.
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
       await ensureSchema(env);
+      try { await dailyBackup(env, audit); } catch (e) { await audit(env, 'backup.fail', { error: String(e?.message || e).slice(0, 200) }); }
+      if (event.cron === BACKUP_CRON) return;
       const today = todayBudapest();
       const workers = (await env.DB.prepare('SELECT id, name, first_name FROM workers WHERE active = 1').all()).results;
       const due = upcomingNameDays(workers, today, 7).filter((x) => x.in_days === 7);
